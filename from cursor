@@ -1,0 +1,496 @@
+# timeseries_modeling.py
+import warnings
+warnings.filterwarnings("ignore")
+
+import importlib
+import math
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple, Union
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+from statsmodels.tsa.holtwinters import ExponentialSmoothing, SimpleExpSmoothing, Holt
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+# Optional: pmdarima for auto_arima baseline
+try:
+    import pmdarima as pm
+    PMDARIMA_AVAILABLE = True
+except Exception:
+    PMDARIMA_AVAILABLE = False
+
+
+# ==========================
+# User-configurable settings
+# ==========================
+DATA_SOURCE_MODE = "csv"  # "csv" or "py_loader"
+CSV_PATH = "/content/raw_sales.csv"     # if using csv
+DATE_COL = "datesold"
+TARGET_COL = "price"
+FREQ: Optional[str] = None        # e.g., "D","MS","M","H"; None lets the code infer
+TEST_HORIZON = 24                 # reserved steps at end for testing
+SEASONAL_PERIOD: Optional[int] = None  # if known; else None tries candidates
+PLOT_FILE = "forecast_comparison.png"
+
+
+# For Python loader: "module.submodule:function_name" returning pd.Series or DataFrame with DatetimeIndex
+PY_LOADER_DOTTED_PATH = "your_module:load_series"
+
+
+# ==========================
+# Utilities and metrics
+# ==========================
+def ensure_datetime_index(series_or_df: Union[pd.Series, pd.DataFrame], freq: Optional[str]) -> pd.Series:
+    if isinstance(series_or_df, pd.DataFrame):
+        if series_or_df.index.dtype.kind != "M":
+            raise ValueError("DataFrame must have a DatetimeIndex.")
+        result = series_or_df.iloc[:, 0].copy()
+    else:
+        result = series_or_df.copy()
+
+    if result.index.dtype.kind != "M":
+        raise ValueError("Series must be indexed by DatetimeIndex.")
+
+    if freq is None:
+        try:
+            inferred = pd.infer_freq(result.index)
+            if inferred is not None:
+                result = result.asfreq(inferred)
+        except Exception:
+            pass
+    else:
+        result = result.asfreq(freq)
+    return result.sort_index()
+
+
+def load_series_from_csv(path: str, date_col: str, target_col: str, freq: Optional[str]) -> pd.Series:
+    df = pd.read_csv(path)
+    # Add this line to inspect column names
+    print("DataFrame columns:", df.columns.tolist())
+    df[date_col] = pd.to_datetime(df[date_col])
+    df = df.sort_values(date_col).set_index(date_col)
+    series = df[target_col].astype(float)
+    return ensure_datetime_index(series, freq)
+
+
+def load_series_from_py_loader(dotted_path: str, freq: Optional[str]) -> pd.Series:
+    # dotted_path format: "module.submodule:function_name"
+    if ":" not in dotted_path:
+        raise ValueError("PY_LOADER_DOTTED_PATH must be 'module.submodule:function_name'")
+    module_path, func_name = dotted_path.split(":")
+    module = importlib.import_module(module_path)
+    loader_fn: Callable = getattr(module, func_name)
+    data = loader_fn()
+    if isinstance(data, pd.Series):
+        series = data
+    elif isinstance(data, pd.DataFrame):
+        series = data.iloc[:, 0]
+    else:
+        raise ValueError("Loader function must return pd.Series or pd.DataFrame with DateTime index.")
+    return ensure_datetime_index(series, freq)
+
+
+def train_test_tail_split(series: pd.Series, horizon: int) -> Tuple[pd.Series, pd.Series]:
+    if horizon <= 0 or horizon >= len(series):
+        raise ValueError("Invalid TEST_HORIZON relative to series length.")
+    return series.iloc[:-horizon], series.iloc[-horizon:]
+
+
+def rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    return math.sqrt(mean_squared_error(y_true, y_pred))
+
+
+def mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    return mean_absolute_error(y_true, y_pred)
+
+
+def mape(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    y_true, y_pred = np.array(y_true), np.array(y_pred)
+    mask = y_true != 0
+    if not np.any(mask):
+        return np.inf
+    return np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])) * 100.0
+
+
+def smape(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    y_true, y_pred = np.array(y_true), np.array(y_pred)
+    denom = (np.abs(y_true) + np.abs(y_pred)) / 2.0
+    mask = denom != 0
+    if not np.any(mask):
+        return np.inf
+    return np.mean(np.abs(y_true[mask] - y_pred[mask]) / denom[mask]) * 100.0
+
+
+@dataclass
+class ModelResult:
+    name: str
+    params: Dict
+    metrics: Dict[str, float]
+    test_forecast: pd.Series
+    fitted_model: Optional[object] = None
+
+
+# ==========================
+# Forecasting methods
+# ==========================
+def moving_average_forecast(train: pd.Series, window: int, horizon: int) -> pd.Series:
+    if window <= 0:
+        raise ValueError("window must be positive")
+    rolling_mean = train.iloc[-window:].mean()
+    index = pd.date_range(start=train.index[-1] + train.index.freq, periods=horizon, freq=train.index.freq)
+    return pd.Series([rolling_mean] * horizon, index=index)
+
+
+def ses_forecast(train: pd.Series, horizon: int, alpha: Optional[float] = None) -> Tuple[pd.Series, object]:
+    model = SimpleExpSmoothing(train, initialization_method="estimated")
+    fit = model.fit(smoothing_level=alpha, optimized=(alpha is None))
+    forecast = fit.forecast(horizon)
+    return forecast, fit
+
+
+def holt_forecast(train: pd.Series, horizon: int, alpha: Optional[float] = None, beta: Optional[float] = None, damped_trend: bool = False) -> Tuple[pd.Series, object]:
+    model = Holt(train, damped_trend=damped_trend, initialization_method="estimated")
+    fit = model.fit(smoothing_level=alpha, smoothing_trend=beta, optimized=(alpha is None or beta is None))
+    forecast = fit.forecast(horizon)
+    return forecast, fit
+
+
+def hw_forecast(train: pd.Series, horizon: int, seasonal_periods: int, trend: Optional[str], seasonal: Optional[str], damped_trend: bool = False) -> Tuple[pd.Series, object]:
+    model = ExponentialSmoothing(
+        train,
+        trend=trend,
+        seasonal=seasonal,
+        seasonal_periods=seasonal_periods,
+        damped_trend=damped_trend,
+        initialization_method="estimated",
+    )
+    fit = model.fit(optimized=True, use_brute=True)
+    forecast = fit.forecast(horizon)
+    return forecast, fit
+
+
+def sarima_forecast(train: pd.Series, horizon: int, order: Tuple[int, int, int], seasonal_order: Tuple[int, int, int, int]) -> Tuple[pd.Series, object]:
+    fit = SARIMAX(train, order=order, seasonal_order=seasonal_order, enforce_stationarity=False, enforce_invertibility=False).fit(disp=False)
+    forecast = fit.get_forecast(horizon).predicted_mean
+    forecast.index = pd.date_range(start=train.index[-1] + train.index.freq, periods=horizon, freq=train.index.freq)
+    return forecast, fit
+
+
+def auto_arima_forecast(train: pd.Series, horizon: int, seasonal_periods: Optional[int] = None) -> Tuple[pd.Series, Optional[object]]:
+    if not PMDARIMA_AVAILABLE:
+        return pd.Series(dtype=float), None
+    model = pm.auto_arima(
+        train,
+        seasonal=seasonal_periods is not None and seasonal_periods > 1,
+        m=(seasonal_periods or 1),
+        stepwise=True,
+        suppress_warnings=True,
+        error_action="ignore",
+        trace=False,
+    )
+    forecast = pd.Series(model.predict(n_periods=horizon), index=pd.date_range(start=train.index[-1] + train.index.freq, periods=horizon, freq=train.index.freq))
+    return forecast, model
+
+
+# ==========================
+# Cross-validation and tuning
+# ==========================
+def rolling_origin_cv(
+    series: pd.Series,
+    horizon: int,
+    n_splits: int = 5,
+    min_train_size: Optional[int] = None,
+) -> List[Tuple[pd.Series, pd.Series]]:
+    tscv = TimeSeriesSplit(n_splits=n_splits, test_size=horizon if min_train_size is None else None)
+    folds: List[Tuple[pd.Series, pd.Series]] = []
+    if min_train_size is None:
+        # standard: fixed horizon per split
+        for train_idx, test_idx in tscv.split(series):
+            # Enforce horizon-sized test set
+            if len(test_idx) != horizon:
+                continue
+            folds.append((series.iloc[train_idx], series.iloc[test_idx]))
+    else:
+        # Manual expanding window with fixed horizon
+        indices = np.arange(len(series))
+        start = 0
+        while True:
+            train_end = max(min_train_size, start + min_train_size)
+            test_end = train_end + horizon
+            if test_end > len(series):
+                break
+            folds.append((series.iloc[:train_end], series.iloc[train_end:test_end]))
+            start += horizon
+    return folds
+
+
+def evaluate_forecast(y_true: pd.Series, y_pred: pd.Series) -> Dict[str, float]:
+    # Align indices
+    y_true, y_pred = y_true.align(y_pred, join="inner")
+    return {
+        "RMSE": rmse(y_true.values, y_pred.values),
+        "MAE": mae(y_true.values, y_pred.values),
+        "MAPE": mape(y_true.values, y_pred.values),
+        "sMAPE": smape(y_true.values, y_pred.values),
+    }
+
+
+def tune_moving_average(series: pd.Series, horizon: int, candidate_windows: List[int]) -> Dict:
+    best_score = np.inf
+    best_params = {}
+    for w in candidate_windows:
+        scores = []
+        for train, test in rolling_origin_cv(series, horizon=horizon, n_splits=5):
+            pred = moving_average_forecast(train, window=w, horizon=len(test))
+            scores.append(rmse(test.values, pred.values))
+        score = float(np.mean(scores))
+        if score < best_score:
+            best_score = score
+            best_params = {"window": w, "cv_RMSE": score}
+    return best_params
+
+
+def tune_ses(series: pd.Series, horizon: int, candidate_alphas: List[Optional[float]]) -> Dict:
+    best_score = np.inf
+    best_params = {}
+    for a in candidate_alphas:
+        scores = []
+        for train, test in rolling_origin_cv(series, horizon=horizon, n_splits=5):
+            pred, _ = ses_forecast(train, horizon=len(test), alpha=a)
+            scores.append(rmse(test.values, pred.values))
+        score = float(np.mean(scores))
+        if score < best_score:
+            best_score = score
+            best_params = {"alpha": a, "cv_RMSE": score}
+    return best_params
+
+
+def tune_holt(series: pd.Series, horizon: int, candidate_alphas: List[Optional[float]], candidate_betas: List[Optional[float]], damped_options: List[bool]) -> Dict:
+    best_score = np.inf
+    best_params = {}
+    for a in candidate_alphas:
+        for b in candidate_betas:
+            for damped in damped_options:
+                scores = []
+                for train, test in rolling_origin_cv(series, horizon=horizon, n_splits=5):
+                    pred, _ = holt_forecast(train, horizon=len(test), alpha=a, beta=b, damped_trend=damped)
+                    scores.append(rmse(test.values, pred.values))
+                score = float(np.mean(scores))
+                if score < best_score:
+                    best_score = score
+                    best_params = {"alpha": a, "beta": b, "damped_trend": damped, "cv_RMSE": score}
+    return best_params
+
+
+def tune_hw(
+    series: pd.Series,
+    horizon: int,
+    seasonal_periods_candidates: List[int],
+    trend_options: List[Optional[str]],
+    seasonal_options: List[Optional[str]],
+    damped_options: List[bool],
+) -> Dict:
+    best_score = np.inf
+    best_params = {}
+    for m in seasonal_periods_candidates:
+        for trend in trend_options:
+            for seasonal in seasonal_options:
+                if seasonal is None and m is not None:
+                    # seasonal=None ignores m; allow, but trend-only model
+                    pass
+                scores = []
+                for train, test in rolling_origin_cv(series, horizon=horizon, n_splits=5):
+                    pred, _ = hw_forecast(train, horizon=len(test), seasonal_periods=m, trend=trend, seasonal=seasonal, damped_trend=False)
+                    scores.append(rmse(test.values, pred.values))
+                score = float(np.mean(scores))
+                if score < best_score:
+                    best_score = score
+                    best_params = {
+                        "seasonal_periods": m,
+                        "trend": trend,
+                        "seasonal": seasonal,
+                        "damped_trend": False,
+                        "cv_RMSE": score,
+                    }
+    return best_params
+
+
+def tune_sarima(
+    series: pd.Series,
+    horizon: int,
+    m_candidates: List[int],
+    p_values: List[int],
+    d_values: List[int],
+    q_values: List[int],
+    P_values: List[int],
+    D_values: List[int],
+    Q_values: List[int],
+) -> Dict:
+    best_score = np.inf
+    best_params = {}
+    for m in m_candidates:
+        for p in p_values:
+            for d in d_values:
+                for q in q_values:
+                    for P in P_values:
+                        for D in D_values:
+                            for Q in Q_values:
+                                scores = []
+                                valid = True
+                                for train, test in rolling_origin_cv(series, horizon=horizon, n_splits=5):
+                                    try:
+                                        pred, _ = sarima_forecast(train, horizon=len(test), order=(p, d, q), seasonal_order=(P, D, Q, m if m > 1 else 0))
+                                        scores.append(rmse(test.values, pred.values))
+                                    except Exception:
+                                        valid = False
+                                        break
+                                if not valid or len(scores) == 0:
+                                    continue
+                                score = float(np.mean(scores))
+                                if score < best_score:
+                                    best_score = score
+                                    best_params = {
+                                        "order": (p, d, q),
+                                        "seasonal_order": (P, D, Q, m if m > 1 else 0),
+                                        "cv_RMSE": score,
+                                    }
+    return best_params
+
+
+# ==========================
+# Orchestration
+# ==========================
+def guess_seasonal_candidates(series: pd.Series) -> List[int]:
+    # Use index frequency or try common periods
+    freq = pd.infer_freq(series.index)
+    if freq is None and series.index.freq is not None:
+        freq = series.index.freqstr
+    if not freq:
+        # Unknown: try a safe set
+        return [1, 7, 12]
+    f = freq.upper()
+    if f.startswith("D"):
+        return [1, 7]
+    if f.startswith("H"):
+        return [1, 24, 24 * 7]
+    if f in ("MS", "M"):
+        return [1, 12]
+    if f.startswith("Q"):
+        return [1, 4]
+    if f.startswith("W"):
+        return [1, 52]
+    return [1, 7, 12]
+
+
+def run_all_models(series: pd.Series, test_horizon: int) -> Tuple[List[ModelResult], pd.DataFrame]:
+    train, test = train_test_tail_split(series, test_horizon)
+    m_candidates = [SEASONAL_PERIOD] if SEASONAL_PERIOD else guess_seasonal_candidates(series)
+
+    # 1) Moving Average
+    ma_params = tune_moving_average(train, test_horizon, candidate_windows=[3, 5, 7, 12, 24])
+    ma_forecast = moving_average_forecast(train, ma_params["window"], test_horizon)
+    ma_metrics = evaluate_forecast(test, ma_forecast)
+    results = [ModelResult("MovingAverage", ma_params, ma_metrics, ma_forecast)]
+
+    # 2) SES
+    ses_params = tune_ses(train, test_horizon, candidate_alphas=[None, 0.2, 0.4, 0.6, 0.8])
+    ses_pred, ses_fit = ses_forecast(train, test_horizon, alpha=ses_params["alpha"])
+    ses_metrics = evaluate_forecast(test, ses_pred)
+    results.append(ModelResult("SES", ses_params, ses_metrics, ses_pred, ses_fit))
+
+    # 3) Holt
+    holt_params = tune_holt(train, test_horizon, candidate_alphas=[None, 0.2, 0.4, 0.6, 0.8], candidate_betas=[None, 0.2, 0.4, 0.6], damped_options=[False, True])
+    holt_pred, holt_fit = holt_forecast(train, test_horizon, alpha=holt_params["alpha"], beta=holt_params["beta"], damped_trend=holt_params["damped_trend"])
+    holt_metrics = evaluate_forecast(test, holt_pred)
+    results.append(ModelResult("Holt", holt_params, holt_metrics, holt_pred, holt_fit))
+
+    # 4) Holt-Winters
+    hw_params = tune_hw(train, test_horizon, seasonal_periods_candidates=m_candidates, trend_options=[None, "add", "mul"], seasonal_options=[None, "add", "mul"], damped_options=[False])
+    hw_pred, hw_fit = hw_forecast(train, test_horizon, seasonal_periods=hw_params["seasonal_periods"], trend=hw_params["trend"], seasonal=hw_params["seasonal"], damped_trend=hw_params["damped_trend"])
+    hw_metrics = evaluate_forecast(test, hw_pred)
+    results.append(ModelResult("HoltWinters", hw_params, hw_metrics, hw_pred, hw_fit))
+
+    # 5) SARIMA (manual grid)
+    sarima_params = tune_sarima(
+        train,
+        test_horizon,
+        m_candidates=m_candidates,
+        p_values=[0, 1, 2],
+        d_values=[0, 1],
+        q_values=[0, 1, 2],
+        P_values=[0, 1],
+        D_values=[0, 1],
+        Q_values=[0, 1, 2],
+    )
+    if sarima_params:
+        sarima_pred, sarima_fit = sarima_forecast(train, test_horizon, sarima_params["order"], sarima_params["seasonal_order"])
+        sarima_metrics = evaluate_forecast(test, sarima_pred)
+        results.append(ModelResult("SARIMA", sarima_params, sarima_metrics, sarima_pred, sarima_fit))
+
+    # 6) Auto-ARIMA (if available)
+    if PMDARIMA_AVAILABLE:
+        aa_pred, aa_fit = auto_arima_forecast(train, test_horizon, seasonal_periods=(m_candidates[0] if m_candidates else None))
+        if not aa_pred.empty:
+            aa_metrics = evaluate_forecast(test, aa_pred)
+            results.append(ModelResult("AutoARIMA", {"auto": True, "m": (m_candidates[0] if m_candidates else 1)}, aa_metrics, aa_pred, aa_fit))
+
+    # Comparison table
+    rows = []
+    for r in results:
+        rows.append({
+            "Model": r.name,
+            **{f"param_{k}": v for k, v in r.params.items() if k != "cv_RMSE"},
+            "CV_RMSE": r.params.get("cv_RMSE", np.nan),
+            **r.metrics,
+        })
+    leaderboard = pd.DataFrame(rows).sort_values(["RMSE", "MAE"]).reset_index(drop=True)
+    return results, leaderboard
+
+
+def plot_forecasts(series: pd.Series, results: List[ModelResult], plot_file: str) -> None:
+    plt.figure(figsize=(12, 6))
+    series.plot(label="Actual", color="black", linewidth=2)
+    for r in results:
+        r.test_forecast.plot(label=f"{r.name}")
+    plt.title("Forecast Comparison")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plot_file)
+    plt.close()
+
+
+def main():
+    # Load series
+    if DATA_SOURCE_MODE == "csv":
+        series = load_series_from_csv(CSV_PATH, DATE_COL, TARGET_COL, FREQ)
+    elif DATA_SOURCE_MODE == "py_loader":
+        series = load_series_from_py_loader(PY_LOADER_DOTTED_PATH, FREQ)
+    else:
+        raise ValueError("Unsupported DATA_SOURCE_MODE")
+
+    # Sanity checks
+    if series.index.freq is None:
+        inferred = pd.infer_freq(series.index)
+        if inferred:
+            series = series.asfreq(inferred)
+        else:
+            # fallback: assume equally spaced, set freq by difference
+            diffs = series.index.to_series().diff().dropna()
+            if len(diffs) > 0:
+                most_common = diffs.mode().iloc[0]
+                series = series.asfreq(most_common)
+
+    results, leaderboard = run_all_models(series, TEST_HORIZON)
+    print("\nModel leaderboard (lower is better):")
+    print(leaderboard.to_string(index=False))
+
+    plot_forecasts(series, results, PLOT_FILE)
+    print(f"\nSaved plot to: {PLOT_FILE}")
+
+
+if __name__ == "__main__":
+    main()
